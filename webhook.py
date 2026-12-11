@@ -431,7 +431,7 @@ def next_answer(number, text_raw):
 def resposta_invalida(answer): 
     text = normalize_text(answer).strip(" .!?,;:") 
     english = ("i can", "let me", "please", "thank you", "sorry", "hello", "what is", "how can", "do you", "your name", "looking for") 
-    return not text or text in ("no", "não", "nao", "yes", "hello", "hi", "thanks", "sorry") or sum(marker in text for marker in english) >= 2 or text.startswith(("no, i ", "yes, i ", "sorry,", "hello,", "hi,")) def reply(business_from, to, text):
+    return not text or text in ("no", "não", "nao", "yes", "hello", "hi", "thanks", "sorry") or sum(marker in text for marker in english) >= 2 or text.startswith(("no, i ", "yes, i ", "sorry,", "hello,", "hi,"))
 
 
 def reply(business_from, to, text): 
