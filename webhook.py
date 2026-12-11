@@ -6,7 +6,7 @@ API = "https://api.zapclaw.app/api/v1/send/text"
 KEY = os.environ.get("ZAPCLAW_API_KEY", "")
 FROM_ENV = os.environ.get("ZAPCLAW_FROM", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 # Conversa em memoria, por numero. Numero novo sempre recebe a
 # saudacao; depois so segue com palavra-chave imobiliaria.
@@ -274,6 +274,8 @@ def gemini_answer(state):
 
 
 def rule_answer(state, text):
+    if state["resumo_enviado"]:
+        return "Boa pergunta! Isso varia conforme o imóvel e a análise, mas eu confirmo certinho pra você antes de fechar, tá?"
     nome = state["nome"]
     if not state["nome"]:
         return ask(state, "nome", "Perfeito! Como posso te chamar?", "Me diz seu nome pra eu te atender melhor?")
@@ -370,7 +372,7 @@ def next_answer(number, text_raw):
             remember(state, "user", text_raw)
             remember(state, "model", answer)
             return answer
-        if state["resumo_enviado"]:
+        if state["resumo_enviado"] and "?" not in text and not any(word in text for word in ("documento", "caução", "caucao", "fiador", "financiamento", "fgts", "visita", "taxa", "garantia", "como funciona", "precisa")):
             if text.startswith(("não", "nao")):
                 state["encerrado"] = True
                 return "Sem problema! Fico por aqui, é só chamar."
