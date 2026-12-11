@@ -1,5 +1,5 @@
 from flask import Flask, request, jsonify
-import requests, os, json, re, threading
+import requests, os, json, re, threading, time
 
 app = Flask(__name__)
 API = "https://api.zapclaw.app/api/v1/send/text"
@@ -13,8 +13,10 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 # Se o Denis enviar manualmente (message.echo/sent), desliga.
 # Gemini humaniza as respostas; se falhar, usa as regras abaixo.
 CONVERSAS = {}
+ENVIADOS = {}  # numero -> [{id, texto, ts}] do proprio robo
 LOCK = threading.Lock()
-PALAVRAS_CHAVE = re.compile(r"\b(comprar|comprando|compra|alugar|alugando|aluguel|imóvel|imovel|imóveis|imoveis|apartamento|apartamentos|casa|casas|terreno|terrenos)\b")
+PALAVRAS_CHAVE = re.compile(r"\b(comprar|comprando|compra|vender|vendendo|venda|alugar|alugando|aluguel|locação|locacao|imóvel|imovel|imóveis|imoveis|apartamento|apartamentos|casa|casas|terreno|terrenos|visita|visitar|preço|preco|valor|bairro|condomínio|condominio|quarto|quartos|suíte|suite|quintal|financiamento|fgts|garantia|garantias|fiador|caução|caucao)\b")
+PALAVRAS_CHAVE = re.compile(r"\b(comprar|comprando|compra|vender|vendendo|venda|alugar|alugando|aluguel|locação|locacao|imóvel|imovel|imóveis|imoveis|apartamento|apartamentos|casa|casas|terreno|terrenos|visita|visitar|preço|preco|valor|bairro|condomínio|condominio|quarto|quartos|suíte|suite|quintal|financiamento|fgts|garantia|garantias|fiador|caução|caucao)\b")
 SAUDACAO = "Olá! Sou o Denis Vilante. Como posso lhe ajudar?"
 TIPOS = [("apartamento", r"\b(apartamento|apto)\b"), ("casa", r"\bcasa\b"), ("terreno", r"\bterreno\b"), ("kitnet", r"\bkitnet\b"), ("studio", r"\bstudio\b"), ("sobrado", r"\bsobrado\b"), ("cobertura", r"\bcobertura\b")]
 DETALHES = ["condomínio", "condominio", "casa térrea", "térrea", "terrea", "cachorro", "pet", "quintal", "garagem", "suíte", "suite", "piscina", "mobiliado", "varanda", "sacada", "elevador", "portaria", "academia", "churrasqueira"]
@@ -124,6 +126,34 @@ def outgoing_recipient(payload):
     if recipient and recipient != canonical_phone(business_number(payload)):
         return recipient
     return ""
+
+
+def normalize_text(value):
+    return re.sub(r"\s+", " ", str(value or "").strip().lower())
+
+
+def register_sent(number, text, message_id=""):
+    number = canonical_phone(number)
+    if not number or not text:
+        return
+    now = time.time()
+    items = [i for i in ENVIADOS.get(number, []) if now - i["ts"] < 1800]
+    items.append({"id": str(message_id or ""), "texto": normalize_text(text), "ts": now})
+    ENVIADOS[number] = items[-20:]
+
+
+def is_own_echo(payload, recipient):
+    echo_text = normalize_text(find_value(payload, ["text", "body", "message", "content", "caption"]))
+    echo_id = find_value(payload, ["message_id", "messageId", "wamid", "id"])
+    now = time.time()
+    for item in ENVIADOS.get(recipient, []):
+        if now - item["ts"] > 1800:
+            continue
+        if echo_id and item["id"] and echo_id == item["id"]:
+            return True
+        if echo_text and echo_text == item["texto"]:
+            return True
+    return False
 
 
 def extract_intent(text):
@@ -400,10 +430,18 @@ def reply(business_from, to, text):
         log("ZAPCLAW_API_KEY ausente; resposta nao enviada para", to)
         return
     body = {"from": business_from, "to": to, "text": text}
+    register_sent(to, text)
     log("ZapClaw API envio:", json.dumps(body, ensure_ascii=False))
     try:
         resp = requests.post(API, headers={"X-API-Key": KEY}, json=body, timeout=10)
         log("ZapClaw API resposta:", resp.status_code, resp.text[:1000])
+        try:
+            sent_data = resp.json()
+            sent_id = find_value(sent_data, ["message_id", "messageId", "wamid", "id"])
+            if sent_id:
+                register_sent(to, text, sent_id)
+        except Exception:
+            pass
     except Exception as exc:
         log("ZapClaw API erro:", repr(exc))
 
@@ -420,6 +458,9 @@ def hook():
         payload = request.form.to_dict() or {"raw": request.get_data(as_text=True)}
     log("WEBHOOK PAYLOAD:", json.dumps(payload, ensure_ascii=False, default=str)[:4000])
     recipient = outgoing_recipient(payload)
+    if recipient and is_own_echo(payload, recipient):
+        log("ECHO DO PROPRIO ROBO IGNORADO para", recipient)
+        return jsonify(ok=True, ignored="own_echo")
     if recipient:
         with LOCK:
             state = CONVERSAS.setdefault(recipient, new_state())
