@@ -7,6 +7,8 @@ KEY = os.environ.get("ZAPCLAW_API_KEY", "")
 FROM_ENV = os.environ.get("ZAPCLAW_FROM", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+CRM_WEBHOOK_URL = os.environ.get("CRM_WEBHOOK_URL", "")
+CRM_SECRET = os.environ.get("CRM_SECRET", "")
 
 # Conversa em memoria, por numero. Numero novo sempre recebe a
 # saudacao; depois so segue com palavra-chave imobiliaria.
@@ -458,6 +460,60 @@ def reply(business_from, to, text):
         log("ZapClaw API erro:", repr(exc))
 
 
+def salvar_crm(numero, state, ultima_cliente, ultima_robo):
+    # Salva o lead na planilha-CRM (Google Sheets via Apps Script) em
+    # thread separada: nunca atrasa nem quebra a resposta ao cliente.
+    try:
+        if not (state.get("ativado") or state.get("resumo_enviado") or state.get("humano")):
+            return
+        if not CRM_WEBHOOK_URL or not CRM_SECRET:
+            log("CRM nao configurado (CRM_WEBHOOK_URL/CRM_SECRET vazios); lead nao salvo")
+            return
+        snapshot = dict(state)
+        snapshot["detalhes"] = list(state.get("detalhes") or [])
+        if snapshot.get("humano") or snapshot.get("desligado_manual"):
+            etapa = "Em atendimento"
+        elif snapshot.get("resumo_enviado"):
+            etapa = "Qualificado"
+        elif snapshot.get("ativado"):
+            etapa = "Qualificando"
+        else:
+            etapa = "Novo"
+        mensagens = []
+        if ultima_cliente:
+            mensagens.append({"quem": "Cliente", "mensagem": ultima_cliente})
+        if ultima_robo:
+            mensagens.append({"quem": "Robô", "mensagem": ultima_robo})
+        payload = {
+            "token": CRM_SECRET,
+            "acao": "upsert_lead",
+            "lead": {
+                "telefone": numero,
+                "nome": snapshot.get("nome", ""),
+                "interesse": snapshot.get("intent", ""),
+                "tipo": snapshot.get("tipo", ""),
+                "bairro": snapshot.get("bairro", ""),
+                "outro_lugar": snapshot.get("outro_lugar", ""),
+                "orcamento": snapshot.get("orcamento", ""),
+                "detalhes": ", ".join(snapshot["detalhes"]),
+                "etapa": etapa,
+                "ultima_mensagem_cliente": ultima_cliente or "",
+                "ultima_resposta_robo": ultima_robo or "",
+                "automatico": "Desligado (manual)" if snapshot.get("desligado_manual") else "Ligado",
+            },
+            "mensagens": mensagens,
+        }
+        def enviar():
+            try:
+                resp = requests.post(CRM_WEBHOOK_URL, json=payload, timeout=8)
+                log("CRM salvo:", resp.status_code)
+            except Exception as exc:
+                log("CRM erro ao salvar:", repr(exc)[:300])
+        threading.Thread(target=enviar, daemon=True).start()
+    except Exception as exc:
+        log("CRM erro ao preparar:", repr(exc)[:300])
+
+
 @app.get("/")
 def health():
     return jsonify(ok=True, gemini=bool(GEMINI_KEY), model=GEMINI_MODEL)
@@ -476,11 +532,14 @@ def hook():
     if recipient:
         with LOCK:
             state = CONVERSAS.setdefault(recipient, new_state())
+            era_lead = bool(state["ativado"] or state["resumo_enviado"] or state["humano"])
             state["desligado_manual"] = True
             state["humano"] = True
             state["saudado"] = True
             state["ativado"] = False
         log("AUTOMATICO DESLIGADO (mensagem manual do Denis) para", recipient)
+        if era_lead:
+            salvar_crm(recipient, dict(state), "", "")
         return jsonify(ok=True, ignored="manual_outgoing")
     if is_status_event(payload):
         log("WEBHOOK IGNORADO: message.status")
@@ -498,6 +557,9 @@ def hook():
             reply(business_from, to, answer)
         else:
             log("CONVERSA SEM RESPOSTA AUTOMATICA para", to)
+        with LOCK:
+            snapshot_crm = dict(CONVERSAS.get(to) or {})
+        salvar_crm(to, snapshot_crm, text_raw, answer or "")
     else:
         log("WEBHOOK SEM RESPOSTA: remetente ou texto nao encontrado")
     return jsonify(ok=True)
