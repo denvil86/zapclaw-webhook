@@ -8,11 +8,13 @@ FROM_ENV = os.environ.get("ZAPCLAW_FROM", "")
 
 # Estado da conversa em memoria, por numero do cliente.
 # Reinicia quando o servico reinicia/deploya.
-# So ativa com palavra-chave imobiliaria; sem ela, silencio total
-# (para o Denis falar manualmente no WhatsApp em coexistencia).
+# Numero novo: primeira mensagem sempre recebe a saudacao.
+# Depois, so segue o fluxo se a resposta tiver palavra-chave
+# imobiliaria; sem ela, silencio total (coexistencia).
 CONVERSAS = {}
 LOCK = threading.Lock()
 PALAVRAS_CHAVE = re.compile(r"\b(comprar|comprando|compra|alugar|alugando|aluguel|imóvel|imovel|imóveis|imoveis|apartamento|apartamentos|casa|casas|terreno|terrenos)\b")
+SAUDACAO = "Olá! Sou o Denis Vilante. Como posso lhe ajudar?"
 
 
 def log(*args):
@@ -134,10 +136,27 @@ def ask(state, stage, first, again):
     return first if count == 0 else again
 
 
+def store_extracted(state, text):
+    intent = extract_intent(text)
+    if intent:
+        state["intent"] = intent
+    budget = extract_budget(text)
+    if budget:
+        state["orcamento"] = budget
+    bairro = extract_bairro(text)
+    if bairro:
+        state["bairro"] = bairro
+
+
 def next_answer(number, text_raw):
     text = text_raw.lower().strip()
     with LOCK:
         state = CONVERSAS.setdefault(number, new_state())
+        if not state["saudado"]:
+            state["saudado"] = True
+            store_extracted(state, text)
+            log("CONVERSA SAUDACAO INICIAL para", number, json.dumps(state, ensure_ascii=False))
+            return SAUDACAO
         if not state["ativado"]:
             if not PALAVRAS_CHAVE.search(text):
                 log("CONVERSA NAO ATIVADA (sem palavra-chave), silencio para", number)
@@ -147,9 +166,9 @@ def next_answer(number, text_raw):
         stage_before = stage_of(state)
         if any(word in text for word in ("reiniciar", "recomeçar", "recomecar", "nova busca", "novo atendimento")):
             state = new_state()
-            state["ativado"] = True
+            state["saudado"] = True
             CONVERSAS[number] = state
-            stage_before = "intent"
+            return SAUDACAO
         intent = extract_intent(text)
         if intent and state["resumo_enviado"] and intent != state["intent"]:
             state = new_state()
@@ -177,10 +196,6 @@ def next_answer(number, text_raw):
         if any(word in text for word in ("humano", "atendente", "falar com uma pessoa", "corretor")):
             state["humano"] = True
             return "Perfeito! Vou te passar para atendimento humano, já com o que você me informou. Só um instante."
-        if not state["saudado"]:
-            state["saudado"] = True
-            if not state["intent"] and not state["bairro"] and not state["orcamento"]:
-                return "Olá! Sou o Denis Vilante. Como posso lhe ajudar?"
         if state["resumo_enviado"]:
             if text.startswith(("não", "nao")):
                 state["encerrado"] = True
