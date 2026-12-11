@@ -11,6 +11,8 @@ FROM_ENV = os.environ.get("ZAPCLAW_FROM", "")
 # Numero novo: primeira mensagem sempre recebe a saudacao.
 # Depois, so segue o fluxo se a resposta tiver palavra-chave
 # imobiliaria; sem ela, silencio total (coexistencia).
+# Se o Denis enviar manualmente (message.echo do app/Web ou
+# message.sent do painel/Inbox), o automatico desliga p/ o numero.
 CONVERSAS = {}
 LOCK = threading.Lock()
 PALAVRAS_CHAVE = re.compile(r"\b(comprar|comprando|compra|alugar|alugando|aluguel|imóvel|imovel|imóveis|imoveis|apartamento|apartamentos|casa|casas|terreno|terrenos)\b")
@@ -47,6 +49,15 @@ def clean_phone(value):
     return re.sub(r"[^0-9]", "", value)
 
 
+def canonical_phone(value):
+    # BR: message.echo/sent traz data.to sem o 9o digito;
+    # message.received traz com o 9o digito. Unifica a chave.
+    digits = clean_phone(value)
+    if len(digits) == 13 and digits.startswith("55") and digits[4] == "9":
+        digits = digits[:4] + digits[5:]
+    return digits
+
+
 def business_number(payload):
     if FROM_ENV:
         return clean_phone(FROM_ENV)
@@ -70,6 +81,33 @@ def is_status_event(payload):
             if not any(message.get(k) for k in ("text", "body", "content", "caption")):
                 return True
     return False
+
+
+def outgoing_recipient(payload):
+    # Mensagem enviada pelo proprio Denis: message.echo (app/Web),
+    # message.sent (painel/Inbox/Chatwoot/agente; nao inclui envios
+    # pela nossa chave de API), ou formatos outgoing/fromMe.
+    if not isinstance(payload, dict):
+        return ""
+    event = str(payload.get("event") or payload.get("type") or "").lower()
+    sent_by = find_value(payload, ["sentBy", "sent_by", "origin"]).lower()
+    if sent_by == "api":
+        return ""
+    from_me = False
+    outgoing = event in ("message.echo", "message.sent", "message.outgoing")
+    for node in walk(payload):
+        for key in ("fromMe", "from_me"):
+            if node.get(key) is True or str(node.get(key)).lower() == "true":
+                from_me = True
+        direction = str(node.get("direction") or "").lower()
+        if direction in ("outgoing", "outbound", "sent"):
+            outgoing = True
+    if not (outgoing or from_me):
+        return ""
+    recipient = canonical_phone(find_value(payload, ["to", "recipient", "recipient_id", "wa_id", "phone", "chatId"]))
+    if recipient and recipient != canonical_phone(business_number(payload)):
+        return recipient
+    return ""
 
 
 def extract_intent(text):
@@ -113,7 +151,7 @@ def extract_bairro(text):
 
 
 def new_state():
-    return {"ativado": False, "saudado": False, "intent": "", "bairro": "", "orcamento": "", "resumo_enviado": False, "humano": False, "encerrado": False, "perguntas": {}}
+    return {"ativado": False, "saudado": False, "desligado_manual": False, "intent": "", "bairro": "", "orcamento": "", "resumo_enviado": False, "humano": False, "encerrado": False, "perguntas": {}}
 
 
 def stage_of(state):
@@ -152,6 +190,9 @@ def next_answer(number, text_raw):
     text = text_raw.lower().strip()
     with LOCK:
         state = CONVERSAS.setdefault(number, new_state())
+        if state["desligado_manual"]:
+            log("CONVERSA DESLIGADA (Denis assumiu manualmente), silencio para", number)
+            return None
         if not state["saudado"]:
             state["saudado"] = True
             store_extracted(state, text)
@@ -239,13 +280,26 @@ def hook():
     if payload is None:
         payload = request.form.to_dict() or {"raw": request.get_data(as_text=True)}
     log("WEBHOOK PAYLOAD:", json.dumps(payload, ensure_ascii=False, default=str)[:4000])
+    recipient = outgoing_recipient(payload)
+    if recipient:
+        with LOCK:
+            state = CONVERSAS.setdefault(recipient, new_state())
+            state["desligado_manual"] = True
+            state["humano"] = True
+            state["saudado"] = True
+            state["ativado"] = False
+        log("AUTOMATICO DESLIGADO (mensagem manual do Denis) para", recipient)
+        return jsonify(ok=True, ignored="manual_outgoing")
     if is_status_event(payload):
         log("WEBHOOK IGNORADO: message.status")
         return jsonify(ok=True, ignored="message.status")
     text_raw = find_value(payload, ["text", "body", "message", "content", "caption"])
-    to = clean_phone(find_value(payload, ["from", "phone", "wa_id", "sender", "remoteJid", "chatId", "author"]))
+    to = canonical_phone(find_value(payload, ["from", "phone", "wa_id", "sender", "remoteJid", "chatId", "author"]))
     business_from = business_number(payload)
     log("WEBHOOK EXTRAIDO:", json.dumps({"business_from": business_from, "from": to, "text": text_raw}, ensure_ascii=False))
+    if to and to == canonical_phone(business_from):
+        log("WEBHOOK IGNORADO: remetente e o proprio numero comercial")
+        return jsonify(ok=True, ignored="self")
     if to and text_raw:
         answer = next_answer(to, text_raw)
         if answer:
