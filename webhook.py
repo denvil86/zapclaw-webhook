@@ -8,8 +8,11 @@ FROM_ENV = os.environ.get("ZAPCLAW_FROM", "")
 
 # Estado da conversa em memoria, por numero do cliente.
 # Reinicia quando o servico reinicia/deploya.
+# So ativa com palavra-chave imobiliaria; sem ela, silencio total
+# (para o Denis falar manualmente no WhatsApp em coexistencia).
 CONVERSAS = {}
 LOCK = threading.Lock()
+PALAVRAS_CHAVE = re.compile(r"\b(comprar|comprando|compra|alugar|alugando|aluguel|imóvel|imovel|imóveis|imoveis|apartamento|apartamentos|casa|casas|terreno|terrenos)\b")
 
 
 def log(*args):
@@ -108,7 +111,7 @@ def extract_bairro(text):
 
 
 def new_state():
-    return {"saudado": False, "intent": "", "bairro": "", "orcamento": "", "resumo_enviado": False, "humano": False, "encerrado": False, "perguntas": {}}
+    return {"ativado": False, "saudado": False, "intent": "", "bairro": "", "orcamento": "", "resumo_enviado": False, "humano": False, "encerrado": False, "perguntas": {}}
 
 
 def stage_of(state):
@@ -135,14 +138,22 @@ def next_answer(number, text_raw):
     text = text_raw.lower().strip()
     with LOCK:
         state = CONVERSAS.setdefault(number, new_state())
+        if not state["ativado"]:
+            if not PALAVRAS_CHAVE.search(text):
+                log("CONVERSA NAO ATIVADA (sem palavra-chave), silencio para", number)
+                return None
+            state["ativado"] = True
+            log("CONVERSA ATIVADA por palavra-chave para", number)
         stage_before = stage_of(state)
         if any(word in text for word in ("reiniciar", "recomeçar", "recomecar", "nova busca", "novo atendimento")):
             state = new_state()
+            state["ativado"] = True
             CONVERSAS[number] = state
             stage_before = "intent"
         intent = extract_intent(text)
         if intent and state["resumo_enviado"] and intent != state["intent"]:
             state = new_state()
+            state["ativado"] = True
             state["saudado"] = True
             state["intent"] = intent
             CONVERSAS[number] = state
@@ -225,7 +236,7 @@ def hook():
         if answer:
             reply(business_from, to, answer)
         else:
-            log("CONVERSA SEM RESPOSTA AUTOMATICA: etapa concluida/humano para", to)
+            log("CONVERSA SEM RESPOSTA AUTOMATICA para", to)
     else:
         log("WEBHOOK SEM RESPOSTA: remetente ou texto nao encontrado")
     return jsonify(ok=True)
