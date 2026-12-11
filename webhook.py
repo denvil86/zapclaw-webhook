@@ -6,17 +6,15 @@ API = "https://api.zapclaw.app/api/v1/send/text"
 KEY = os.environ.get("ZAPCLAW_API_KEY", "")
 FROM_ENV = os.environ.get("ZAPCLAW_FROM", "")
 
-# Estado da conversa em memoria, por numero do cliente.
-# Reinicia quando o servico reinicia/deploya.
-# Numero novo: primeira mensagem sempre recebe a saudacao.
-# Depois, so segue o fluxo se a resposta tiver palavra-chave
-# imobiliaria; sem ela, silencio total (coexistencia).
-# Se o Denis enviar manualmente (message.echo do app/Web ou
-# message.sent do painel/Inbox), o automatico desliga p/ o numero.
+# Conversa em memoria, por numero. Numero novo sempre recebe a
+# saudacao; depois so segue com palavra-chave imobiliaria.
+# Se o Denis enviar manualmente (message.echo/sent), desliga.
 CONVERSAS = {}
 LOCK = threading.Lock()
 PALAVRAS_CHAVE = re.compile(r"\b(comprar|comprando|compra|alugar|alugando|aluguel|imóvel|imovel|imóveis|imoveis|apartamento|apartamentos|casa|casas|terreno|terrenos)\b")
 SAUDACAO = "Olá! Sou o Denis Vilante. Como posso lhe ajudar?"
+TIPOS = [("apartamento", r"\b(apartamento|apto)\b"), ("casa", r"\bcasa\b"), ("terreno", r"\bterreno\b"), ("kitnet", r"\bkitnet\b"), ("studio", r"\bstudio\b"), ("sobrado", r"\bsobrado\b"), ("cobertura", r"\bcobertura\b")]
+DETALHES = ["condomínio", "condominio", "casa térrea", "térrea", "terrea", "cachorro", "pet", "quintal", "garagem", "suíte", "suite", "piscina", "mobiliado", "varanda", "sacada", "elevador", "portaria", "academia", "churrasqueira"]
 
 
 def log(*args):
@@ -50,8 +48,6 @@ def clean_phone(value):
 
 
 def canonical_phone(value):
-    # BR: message.echo/sent traz data.to sem o 9o digito;
-    # message.received traz com o 9o digito. Unifica a chave.
     digits = clean_phone(value)
     if len(digits) == 13 and digits.startswith("55") and digits[4] == "9":
         digits = digits[:4] + digits[5:]
@@ -84,9 +80,6 @@ def is_status_event(payload):
 
 
 def outgoing_recipient(payload):
-    # Mensagem enviada pelo proprio Denis: message.echo (app/Web),
-    # message.sent (painel/Inbox/Chatwoot/agente; nao inclui envios
-    # pela nossa chave de API), ou formatos outgoing/fromMe.
     if not isinstance(payload, dict):
         return ""
     event = str(payload.get("event") or payload.get("type") or "").lower()
@@ -99,8 +92,7 @@ def outgoing_recipient(payload):
         for key in ("fromMe", "from_me"):
             if node.get(key) is True or str(node.get(key)).lower() == "true":
                 from_me = True
-        direction = str(node.get("direction") or "").lower()
-        if direction in ("outgoing", "outbound", "sent"):
+        if str(node.get("direction") or "").lower() in ("outgoing", "outbound", "sent"):
             outgoing = True
     if not (outgoing or from_me):
         return ""
@@ -115,6 +107,20 @@ def extract_intent(text):
         return "alugar"
     if "compr" in text:
         return "comprar"
+    return ""
+
+
+def extract_tipo(text):
+    for nome, pattern in TIPOS:
+        if re.search(pattern, text):
+            return nome
+    return ""
+
+
+def extract_nome(text_raw, text):
+    match = re.search(r"(?:meu nome é|meu nome e|me chamo|sou o|sou a|sou)\s+([a-zà-ÿ]+(?:\s+[a-zà-ÿ]+)?)", text)
+    if match and match.group(1).split()[0] not in ("de", "do", "da", "um", "uma"):
+        return match.group(1).title()
     return ""
 
 
@@ -150,8 +156,19 @@ def extract_bairro(text):
     return ""
 
 
+def extract_detalhes(text):
+    found = []
+    for item in DETALHES:
+        if item in text and item not in found:
+            found.append(item)
+    match = re.search(r"(\d+)\s*quartos?", text)
+    if match:
+        found.append(match.group(1) + " quartos")
+    return found
+
+
 def new_state():
-    return {"ativado": False, "saudado": False, "desligado_manual": False, "intent": "", "bairro": "", "orcamento": "", "resumo_enviado": False, "humano": False, "encerrado": False, "perguntas": {}}
+    return {"ativado": False, "saudado": False, "desligado_manual": False, "nome": "", "intent": "", "tipo": "", "bairro": "", "outro_lugar": "", "orcamento": "", "detalhes": [], "detalhes_perguntado": False, "resumo_enviado": False, "humano": False, "encerrado": False, "perguntas": {}}
 
 
 def stage_of(state):
@@ -159,12 +176,20 @@ def stage_of(state):
         return "encerrado"
     if state["resumo_enviado"]:
         return "resumo"
+    if not state["nome"]:
+        return "nome"
     if not state["intent"]:
         return "intent"
+    if not state["tipo"]:
+        return "tipo"
     if not state["bairro"]:
         return "bairro"
+    if not state["outro_lugar"]:
+        return "outro_lugar"
     if not state["orcamento"]:
         return "orcamento"
+    if not state["detalhes_perguntado"]:
+        return "detalhes"
     return "resumo"
 
 
@@ -174,16 +199,25 @@ def ask(state, stage, first, again):
     return first if count == 0 else again
 
 
-def store_extracted(state, text):
+def store_extracted(state, text_raw, text):
+    nome = extract_nome(text_raw, text)
+    if nome:
+        state["nome"] = nome.split()[0]
     intent = extract_intent(text)
     if intent:
         state["intent"] = intent
+    tipo = extract_tipo(text)
+    if tipo:
+        state["tipo"] = tipo
     budget = extract_budget(text)
     if budget:
         state["orcamento"] = budget
     bairro = extract_bairro(text)
-    if bairro:
+    if bairro and not state["bairro"]:
         state["bairro"] = bairro
+    for detalhe in extract_detalhes(text):
+        if detalhe not in state["detalhes"]:
+            state["detalhes"].append(detalhe)
 
 
 def next_answer(number, text_raw):
@@ -195,7 +229,7 @@ def next_answer(number, text_raw):
             return None
         if not state["saudado"]:
             state["saudado"] = True
-            store_extracted(state, text)
+            store_extracted(state, text_raw, text)
             log("CONVERSA SAUDACAO INICIAL para", number, json.dumps(state, ensure_ascii=False))
             return SAUDACAO
         if not state["ativado"]:
@@ -212,48 +246,77 @@ def next_answer(number, text_raw):
             return SAUDACAO
         intent = extract_intent(text)
         if intent and state["resumo_enviado"] and intent != state["intent"]:
+            nome = state["nome"]
             state = new_state()
-            state["ativado"] = True
-            state["saudado"] = True
-            state["intent"] = intent
+            state.update({"ativado": True, "saudado": True, "nome": nome, "intent": intent})
             CONVERSAS[number] = state
-            stage_before = "bairro"
-        elif intent:
-            state["intent"] = intent
-        budget = extract_budget(text)
-        if budget:
-            state["orcamento"] = budget
-        bairro = extract_bairro(text)
-        if bairro:
-            state["bairro"] = bairro
+            stage_before = stage_of(state)
+        store_extracted(state, text_raw, text)
+        # Respostas livres conforme a etapa em que estavamos.
+        if stage_before == "nome" and not state["nome"]:
+            candidate = re.sub(r"\b(?:quero|alugar|comprar|um|uma|imóvel|imovel|casa|apartamento|terreno)\b", " ", text).strip(" .,!?")
+            words = [w for w in candidate.split() if w.isalpha()]
+            if 1 <= len(words) <= 3 and words[0] not in ("oi", "olá", "ola", "bom", "boa"):
+                state["nome"] = words[0].title()
         elif stage_before == "bairro" and not state["bairro"]:
             candidate = re.sub(r"r\$|\d[\d.,]*|\b(?:mil|quero|alugar|comprar|um|uma|imóvel|imovel|casa|apartamento)\b", " ", text)
             candidate = clean_bairro(candidate)
             if candidate and candidate.lower() not in ("oi", "olá", "ola", "bom dia", "boa tarde", "boa noite"):
                 state["bairro"] = candidate
+        elif stage_before == "outro_lugar" and not state["outro_lugar"]:
+            if text.startswith(("não", "nao", "só", "so ", "somente")) or "só esse" in text or "so esse" in text:
+                state["outro_lugar"] = "só " + state["bairro"]
+            elif any(word in text for word in ("sim", "serve", "também", "tambem", "pode", "aceito", "outro")):
+                state["outro_lugar"] = "aceita outro lugar também"
+            else:
+                lugar = clean_bairro(text)
+                state["outro_lugar"] = ("também aceita " + lugar) if lugar else "aceita outro lugar também"
+        elif stage_before == "detalhes":
+            state["detalhes_perguntado"] = True
+            if not any(word in text for word in ("não", "nao", "nenhum", "tanto faz", "sem preferência", "sem preferencia")):
+                livre = text_raw.strip()[:140]
+                if livre and livre.lower() not in [d.lower() for d in state["detalhes"]]:
+                    state["detalhes"].append(livre)
         log("CONVERSA ESTADO:", json.dumps({"numero": number, **state}, ensure_ascii=False))
+        nome = state["nome"]
+        oi_nome = (nome + ", ") if nome else ""
         if state["humano"]:
             return None
         if any(word in text for word in ("humano", "atendente", "falar com uma pessoa", "corretor")):
             state["humano"] = True
-            return "Perfeito! Vou te passar para atendimento humano, já com o que você me informou. Só um instante."
+            return "Claro! Já te passo pra atendimento humano, tá? Só um instante."
         if state["resumo_enviado"]:
             if text.startswith(("não", "nao")):
                 state["encerrado"] = True
-                return "Sem problema! Fico por aqui. Se quiser, é só chamar."
+                return "Sem problema! Fico por aqui, é só chamar."
             return None
+        if not state["nome"]:
+            return ask(state, "nome", "Perfeito! Como posso te chamar?", "Me diz seu nome pra eu te atender melhor?")
         if not state["intent"]:
-            return ask(state, "intent", "Você quer comprar ou alugar um imóvel?", "Só para eu te ajudar certo: é para comprar ou para alugar?")
+            return ask(state, "intent", f"Prazer, {nome}! Você procura pra comprar ou pra alugar?", f"{nome}, é pra comprar ou pra alugar?")
+        if not state["tipo"]:
+            return ask(state, "tipo", f"Boa, {nome}! Você pensa em casa, apartamento ou terreno?", "E o que você procura: casa, apartamento ou terreno?")
         if not state["bairro"]:
-            return ask(state, "bairro", f"Perfeito, {state['intent']}! Qual bairro ou região você procura?", "E qual bairro ou região você prefere?")
+            return ask(state, "bairro", f"Entendi, {nome}. Tem algum bairro ou região em mente?", "Qual bairro ou região você prefere?")
+        if not state["outro_lugar"]:
+            return ask(state, "outro_lugar", f"{state['bairro']}, anotado. Outro lugar também serve, ou só por lá mesmo?", "Se aparecer algo bom em outro bairro, serve também?")
         if not state["orcamento"]:
             if state["intent"] == "alugar":
-                return ask(state, "orcamento", f"Ótimo, {state['bairro']}! Qual é sua renda ou orçamento mensal aproximado?", "Pode me passar um valor aproximado por mês? Por exemplo: R$ 2.000.")
-            return ask(state, "orcamento", f"Ótimo, {state['bairro']}! Qual é seu orçamento aproximado para comprar?", "Pode me passar um valor aproximado? Por exemplo: R$ 300 mil.")
+                return ask(state, "orcamento", f"Show, {nome}. E de orçamento por mês, mais ou menos quanto?", "Me passa um valor aproximado por mês? Tipo R$ 2.000.")
+            return ask(state, "orcamento", f"Show, {nome}. E de orçamento, mais ou menos quanto você pensa em investir?", "Me passa um valor aproximado? Tipo R$ 300 mil.")
+        if not state["detalhes_perguntado"]:
+            state["detalhes_perguntado"] = True
+            return f"Anotado, {nome}. Tem algum detalhe importante pra você? Tipo condomínio, casa térrea, quintal pro cachorro..."
         state["resumo_enviado"] = True
-        label = "renda/orçamento mensal" if state["intent"] == "alugar" else "orçamento"
-        return (f"Perfeito, registrei: você quer {state['intent']}, bairro/região: {state['bairro']}, "
-                f"{label} aproximado: {state['orcamento']}. Vou fazer as buscas e já retorno com opções para você.")
+        detalhes = ""
+        if state["detalhes"]:
+            detalhes = ", com " + ", ".join(state["detalhes"][:4])
+        outro = ""
+        if state["outro_lugar"] and not state["outro_lugar"].startswith("só"):
+            outro = f" ({state['outro_lugar']})"
+        return (f"Fechou, {nome}: {state['tipo']} pra {state['intent']} em {state['bairro']}{outro}, "
+                f"na faixa de {state['orcamento']}{detalhes}. "
+                "Vou verificar com os parceiros e já te retorno com opções, tá bom?")
 
 
 def reply(business_from, to, text):
