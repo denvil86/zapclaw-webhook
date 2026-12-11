@@ -5,16 +5,29 @@ app = Flask(__name__)
 API = "https://api.zapclaw.app/api/v1/send/text"
 KEY = os.environ.get("ZAPCLAW_API_KEY", "")
 FROM_ENV = os.environ.get("ZAPCLAW_FROM", "")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 
 # Conversa em memoria, por numero. Numero novo sempre recebe a
 # saudacao; depois so segue com palavra-chave imobiliaria.
 # Se o Denis enviar manualmente (message.echo/sent), desliga.
+# Gemini humaniza as respostas; se falhar, usa as regras abaixo.
 CONVERSAS = {}
 LOCK = threading.Lock()
 PALAVRAS_CHAVE = re.compile(r"\b(comprar|comprando|compra|alugar|alugando|aluguel|imóvel|imovel|imóveis|imoveis|apartamento|apartamentos|casa|casas|terreno|terrenos)\b")
 SAUDACAO = "Olá! Sou o Denis Vilante. Como posso lhe ajudar?"
 TIPOS = [("apartamento", r"\b(apartamento|apto)\b"), ("casa", r"\bcasa\b"), ("terreno", r"\bterreno\b"), ("kitnet", r"\bkitnet\b"), ("studio", r"\bstudio\b"), ("sobrado", r"\bsobrado\b"), ("cobertura", r"\bcobertura\b")]
 DETALHES = ["condomínio", "condominio", "casa térrea", "térrea", "terrea", "cachorro", "pet", "quintal", "garagem", "suíte", "suite", "piscina", "mobiliado", "varanda", "sacada", "elevador", "portaria", "academia", "churrasqueira"]
+PROMPT_DENIS = """Você responde no WhatsApp como Denis Vilante, corretor de imóveis, em português brasileiro, de forma humanizada, calorosa e natural, como uma pessoa de verdade conversando.
+Regras:
+- Mensagens curtas de WhatsApp, no máximo 2 frases curtas, e UMA pergunta por vez.
+- Use o nome da pessoa quando souber, sem repetir o nome em toda mensagem.
+- Objetivo da conversa, nesta ordem, pulando o que já foi respondido: saber o nome; comprar ou alugar; tipo de imóvel (casa, apartamento, terreno...); bairro ou região; se outro lugar também serve; orçamento (ou renda/orçamento mensal no aluguel); detalhes livres importantes (condomínio, casa térrea, quintal pro cachorro, quartos etc.).
+- Nunca repita uma pergunta já respondida. Aproveite tudo que a pessoa já disse.
+- Não invente imóveis, preços, endereços ou disponibilidade. Não prometa imóvel específico.
+- Quando tiver nome, comprar/alugar, tipo, bairro, outro lugar, orçamento e detalhes, faça um resumo natural e termine dizendo que vai verificar com os parceiros e já retorna com opções.
+- Não diga que é uma IA, robô ou assistente virtual. Não use listas, markdown, emojis em excesso (no máximo um, e raramente) nem texto formal de robô.
+- Responda somente com a mensagem que será enviada ao cliente, sem aspas e sem explicações."""
 
 
 def log(*args):
@@ -117,7 +130,7 @@ def extract_tipo(text):
     return ""
 
 
-def extract_nome(text_raw, text):
+def extract_nome(text):
     match = re.search(r"(?:meu nome é|meu nome e|me chamo|sou o|sou a|sou)\s+([a-zà-ÿ]+(?:\s+[a-zà-ÿ]+)?)", text)
     if match and match.group(1).split()[0] not in ("de", "do", "da", "um", "uma"):
         return match.group(1).title()
@@ -168,7 +181,7 @@ def extract_detalhes(text):
 
 
 def new_state():
-    return {"ativado": False, "saudado": False, "desligado_manual": False, "nome": "", "intent": "", "tipo": "", "bairro": "", "outro_lugar": "", "orcamento": "", "detalhes": [], "detalhes_perguntado": False, "resumo_enviado": False, "humano": False, "encerrado": False, "perguntas": {}}
+    return {"ativado": False, "saudado": False, "desligado_manual": False, "nome": "", "intent": "", "tipo": "", "bairro": "", "outro_lugar": "", "orcamento": "", "detalhes": [], "detalhes_perguntado": False, "resumo_enviado": False, "humano": False, "encerrado": False, "perguntas": {}, "historico": []}
 
 
 def stage_of(state):
@@ -199,8 +212,8 @@ def ask(state, stage, first, again):
     return first if count == 0 else again
 
 
-def store_extracted(state, text_raw, text):
-    nome = extract_nome(text_raw, text)
+def store_extracted(state, text):
+    nome = extract_nome(text)
     if nome:
         state["nome"] = nome.split()[0]
     intent = extract_intent(text)
@@ -220,6 +233,63 @@ def store_extracted(state, text_raw, text):
             state["detalhes"].append(detalhe)
 
 
+def remember(state, role, text):
+    if text:
+        state["historico"].append({"role": role, "text": text[:500]})
+        state["historico"] = state["historico"][-16:]
+
+
+def gemini_answer(state):
+    if not GEMINI_KEY:
+        log("Gemini sem GEMINI_API_KEY; usando regras")
+        return ""
+    conhecidos = {k: state[k] for k in ("nome", "intent", "tipo", "bairro", "outro_lugar", "orcamento", "detalhes") if state[k]}
+    contexto = PROMPT_DENIS + "\n\nDados ja coletados (nao pergunte de novo): " + json.dumps(conhecidos, ensure_ascii=False) + "\nEtapa atual: " + stage_of(state)
+    contents = [{"role": h["role"], "parts": [{"text": h["text"]}]} for h in state["historico"][-12:]]
+    body = {"systemInstruction": {"parts": [{"text": contexto}]}, "contents": contents, "generationConfig": {"temperature": 0.7, "maxOutputTokens": 220}}
+    try:
+        resp = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent", headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}, json=body, timeout=20)
+        log("Gemini API resposta status:", resp.status_code)
+        if resp.status_code != 200:
+            log("Gemini API erro:", resp.text[:500])
+            return ""
+        data = resp.json()
+        parts = data["candidates"][0]["content"]["parts"]
+        answer = "".join(p.get("text", "") for p in parts).strip().strip('"')
+        return answer[:700]
+    except Exception as exc:
+        log("Gemini API excecao:", repr(exc))
+        return ""
+
+
+def rule_answer(state, text):
+    nome = state["nome"]
+    if not state["nome"]:
+        return ask(state, "nome", "Perfeito! Como posso te chamar?", "Me diz seu nome pra eu te atender melhor?")
+    if not state["intent"]:
+        return ask(state, "intent", f"Prazer, {nome}! Você procura pra comprar ou pra alugar?", f"{nome}, é pra comprar ou pra alugar?")
+    if not state["tipo"]:
+        return ask(state, "tipo", f"Boa, {nome}! Você pensa em casa, apartamento ou terreno?", "E o que você procura: casa, apartamento ou terreno?")
+    if not state["bairro"]:
+        return ask(state, "bairro", f"Entendi, {nome}. Tem algum bairro ou região em mente?", "Qual bairro ou região você prefere?")
+    if not state["outro_lugar"]:
+        return ask(state, "outro_lugar", f"{state['bairro']}, anotado. Outro lugar também serve, ou só por lá mesmo?", "Se aparecer algo bom em outro bairro, serve também?")
+    if not state["orcamento"]:
+        if state["intent"] == "alugar":
+            return ask(state, "orcamento", f"Show, {nome}. E de orçamento por mês, mais ou menos quanto?", "Me passa um valor aproximado por mês? Tipo R$ 2.000.")
+        return ask(state, "orcamento", f"Show, {nome}. E de orçamento, mais ou menos quanto você pensa em investir?", "Me passa um valor aproximado? Tipo R$ 300 mil.")
+    if not state["detalhes_perguntado"]:
+        state["detalhes_perguntado"] = True
+        return f"Anotado, {nome}. Tem algum detalhe importante pra você? Tipo condomínio, casa térrea, quintal pro cachorro..."
+    state["resumo_enviado"] = True
+    detalhes = (" , com " + ", ".join(state["detalhes"][:4])) if state["detalhes"] else ""
+    detalhes = detalhes.replace(" ,", ",")
+    outro = f" ({state['outro_lugar']})" if state["outro_lugar"] and not state["outro_lugar"].startswith("só") else ""
+    return (f"Fechou, {nome}: {state['tipo']} pra {state['intent']} em {state['bairro']}{outro}, "
+            f"na faixa de {state['orcamento']}{detalhes}. "
+            "Vou verificar com os parceiros e já te retorno com opções, tá bom?")
+
+
 def next_answer(number, text_raw):
     text = text_raw.lower().strip()
     with LOCK:
@@ -229,8 +299,10 @@ def next_answer(number, text_raw):
             return None
         if not state["saudado"]:
             state["saudado"] = True
-            store_extracted(state, text_raw, text)
-            log("CONVERSA SAUDACAO INICIAL para", number, json.dumps(state, ensure_ascii=False))
+            store_extracted(state, text)
+            remember(state, "user", text_raw)
+            remember(state, "model", SAUDACAO)
+            log("CONVERSA SAUDACAO INICIAL para", number)
             return SAUDACAO
         if not state["ativado"]:
             if not PALAVRAS_CHAVE.search(text):
@@ -243,6 +315,8 @@ def next_answer(number, text_raw):
             state = new_state()
             state["saudado"] = True
             CONVERSAS[number] = state
+            remember(state, "user", text_raw)
+            remember(state, "model", SAUDACAO)
             return SAUDACAO
         intent = extract_intent(text)
         if intent and state["resumo_enviado"] and intent != state["intent"]:
@@ -251,8 +325,7 @@ def next_answer(number, text_raw):
             state.update({"ativado": True, "saudado": True, "nome": nome, "intent": intent})
             CONVERSAS[number] = state
             stage_before = stage_of(state)
-        store_extracted(state, text_raw, text)
-        # Respostas livres conforme a etapa em que estavamos.
+        store_extracted(state, text)
         if stage_before == "nome" and not state["nome"]:
             candidate = re.sub(r"\b(?:quero|alugar|comprar|um|uma|imóvel|imovel|casa|apartamento|terreno)\b", " ", text).strip(" .,!?")
             words = [w for w in candidate.split() if w.isalpha()]
@@ -277,46 +350,36 @@ def next_answer(number, text_raw):
                 livre = text_raw.strip()[:140]
                 if livre and livre.lower() not in [d.lower() for d in state["detalhes"]]:
                     state["detalhes"].append(livre)
-        log("CONVERSA ESTADO:", json.dumps({"numero": number, **state}, ensure_ascii=False))
-        nome = state["nome"]
-        oi_nome = (nome + ", ") if nome else ""
+        log("CONVERSA ESTADO:", json.dumps({"numero": number, **{k: v for k, v in state.items() if k != "historico"}}, ensure_ascii=False))
         if state["humano"]:
             return None
         if any(word in text for word in ("humano", "atendente", "falar com uma pessoa", "corretor")):
             state["humano"] = True
-            return "Claro! Já te passo pra atendimento humano, tá? Só um instante."
+            answer = "Claro! Já te passo pra atendimento humano, tá? Só um instante."
+            remember(state, "user", text_raw)
+            remember(state, "model", answer)
+            return answer
         if state["resumo_enviado"]:
             if text.startswith(("não", "nao")):
                 state["encerrado"] = True
                 return "Sem problema! Fico por aqui, é só chamar."
             return None
-        if not state["nome"]:
-            return ask(state, "nome", "Perfeito! Como posso te chamar?", "Me diz seu nome pra eu te atender melhor?")
-        if not state["intent"]:
-            return ask(state, "intent", f"Prazer, {nome}! Você procura pra comprar ou pra alugar?", f"{nome}, é pra comprar ou pra alugar?")
-        if not state["tipo"]:
-            return ask(state, "tipo", f"Boa, {nome}! Você pensa em casa, apartamento ou terreno?", "E o que você procura: casa, apartamento ou terreno?")
-        if not state["bairro"]:
-            return ask(state, "bairro", f"Entendi, {nome}. Tem algum bairro ou região em mente?", "Qual bairro ou região você prefere?")
-        if not state["outro_lugar"]:
-            return ask(state, "outro_lugar", f"{state['bairro']}, anotado. Outro lugar também serve, ou só por lá mesmo?", "Se aparecer algo bom em outro bairro, serve também?")
-        if not state["orcamento"]:
-            if state["intent"] == "alugar":
-                return ask(state, "orcamento", f"Show, {nome}. E de orçamento por mês, mais ou menos quanto?", "Me passa um valor aproximado por mês? Tipo R$ 2.000.")
-            return ask(state, "orcamento", f"Show, {nome}. E de orçamento, mais ou menos quanto você pensa em investir?", "Me passa um valor aproximado? Tipo R$ 300 mil.")
-        if not state["detalhes_perguntado"]:
+        remember(state, "user", text_raw)
+        etapa = stage_of(state)
+        if etapa == "detalhes":
             state["detalhes_perguntado"] = True
-            return f"Anotado, {nome}. Tem algum detalhe importante pra você? Tipo condomínio, casa térrea, quintal pro cachorro..."
-        state["resumo_enviado"] = True
-        detalhes = ""
-        if state["detalhes"]:
-            detalhes = ", com " + ", ".join(state["detalhes"][:4])
-        outro = ""
-        if state["outro_lugar"] and not state["outro_lugar"].startswith("só"):
-            outro = f" ({state['outro_lugar']})"
-        return (f"Fechou, {nome}: {state['tipo']} pra {state['intent']} em {state['bairro']}{outro}, "
-                f"na faixa de {state['orcamento']}{detalhes}. "
-                "Vou verificar com os parceiros e já te retorno com opções, tá bom?")
+        answer = gemini_answer(state)
+        if answer:
+            if etapa == "resumo":
+                state["resumo_enviado"] = True
+            remember(state, "model", answer)
+            return answer
+        log("Gemini indisponivel; fallback de regras para", number)
+        if etapa == "detalhes":
+            state["detalhes_perguntado"] = False
+        answer = rule_answer(state, text)
+        remember(state, "model", answer)
+        return answer
 
 
 def reply(business_from, to, text):
@@ -334,7 +397,7 @@ def reply(business_from, to, text):
 
 @app.get("/")
 def health():
-    return jsonify(ok=True)
+    return jsonify(ok=True, gemini=bool(GEMINI_KEY), model=GEMINI_MODEL)
 
 
 @app.post("/webhook")
