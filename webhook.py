@@ -173,7 +173,7 @@ def extract_tipo(text):
 
 def extract_nome(text):
     match = re.search(r"(?:meu nome é|meu nome e|me chamo|sou o|sou a|sou)\s+([a-zà-ÿ]+(?:\s+[a-zà-ÿ]+)?)", text)
-    if match and match.group(1).split()[0] not in ("de", "do", "da", "um", "uma"):
+    if match and match.group(1).split()[0] not in ("de", "do", "da", "um", "uma", "no", "na", "em", "para", "pra", "com", "sem", "denis", "sim", "não", "nao", "yes"):
         return match.group(1).title()
     return ""
 
@@ -369,10 +369,10 @@ def next_answer(number, text_raw):
             CONVERSAS[number] = state
             stage_before = stage_of(state)
         store_extracted(state, text)
-        if stage_before == "nome" and not state["nome"]:
+        if stage_before == "nome" and not state["nome"] and not PALAVRAS_CHAVE.search(text) and not extract_bairro(text) and not extract_tipo(text):
             candidate = re.sub(r"\b(?:quero|alugar|comprar|um|uma|imóvel|imovel|casa|apartamento|terreno)\b", " ", text).strip(" .,!?")
             words = [w for w in candidate.split() if w.isalpha()]
-            if 1 <= len(words) <= 3 and words[0] not in ("oi", "olá", "ola", "bom", "boa"):
+            if 1 <= len(words) <= 3 and words[0] not in ("oi", "olá", "ola", "bom", "boa", "no", "na", "em", "de", "do", "da", "para", "pra", "com", "sem", "denis", "sim", "não", "nao", "yes"):
                 state["nome"] = words[0].title()
         elif stage_before == "bairro" and not state["bairro"]:
             candidate = re.sub(r"r\$|\d[\d.,]*|\b(?:mil|quero|alugar|comprar|um|uma|imóvel|imovel|casa|apartamento)\b", " ", text)
@@ -411,7 +411,10 @@ def next_answer(number, text_raw):
         etapa = stage_of(state)
         if etapa == "detalhes":
             state["detalhes_perguntado"] = True
-        answer = gemini_answer(state)
+        answer = gemini_answer(state)        
+        if answer and resposta_invalida(answer):            
+            log("Gemini resposta invalida bloqueada:", answer[:200])            
+            answer = ""
         if answer:
             if etapa == "resumo":
                 state["resumo_enviado"] = True
@@ -425,7 +428,16 @@ def next_answer(number, text_raw):
         return answer
 
 
-def reply(business_from, to, text):
+def resposta_invalida(answer): 
+    text = normalize_text(answer).strip(" .!?,;:") 
+    english = ("i can", "let me", "please", "thank you", "sorry", "hello", "what is", "how can", "do you", "your name", "looking for") 
+    return not text or text in ("no", "não", "nao", "yes", "hello", "hi", "thanks", "sorry") or sum(marker in text for marker in english) >= 2 or text.startswith(("no, i ", "yes, i ", "sorry,", "hello,", "hi,")) def reply(business_from, to, text):
+
+
+def reply(business_from, to, text): 
+    if resposta_invalida(text): 
+        log("Resposta invalida bloqueada no envio:", repr(text)[:200]) 
+        text = "Entendi! Me conta um pouco mais pra eu te ajudar melhor: você procura pra comprar ou pra alugar?" 
     if not KEY:
         log("ZAPCLAW_API_KEY ausente; resposta nao enviada para", to)
         return
