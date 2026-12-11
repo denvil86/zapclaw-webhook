@@ -108,7 +108,7 @@ def extract_bairro(text):
 
 
 def new_state():
-    return {"intent": "", "bairro": "", "orcamento": "", "resumo_enviado": False, "humano": False, "encerrado": False, "perguntas": {}}
+    return {"saudado": False, "intent": "", "bairro": "", "orcamento": "", "resumo_enviado": False, "humano": False, "encerrado": False, "perguntas": {}}
 
 
 def stage_of(state):
@@ -143,6 +143,7 @@ def next_answer(number, text_raw):
         intent = extract_intent(text)
         if intent and state["resumo_enviado"] and intent != state["intent"]:
             state = new_state()
+            state["saudado"] = True
             state["intent"] = intent
             CONVERSAS[number] = state
             stage_before = "bairro"
@@ -162,19 +163,20 @@ def next_answer(number, text_raw):
         log("CONVERSA ESTADO:", json.dumps({"numero": number, **state}, ensure_ascii=False))
         if state["humano"]:
             return None
-        if any(word in text for word in ("humano", "atendente", "falar com o denis", "falar com uma pessoa", "corretor")):
+        if any(word in text for word in ("humano", "atendente", "falar com uma pessoa", "corretor")):
             state["humano"] = True
-            return "Perfeito! Vou te passar para atendimento humano com o Denis, já com o que você me informou. Só um instante."
+            return "Perfeito! Vou te passar para atendimento humano, já com o que você me informou. Só um instante."
+        if not state["saudado"]:
+            state["saudado"] = True
+            if not state["intent"] and not state["bairro"] and not state["orcamento"]:
+                return "Olá! Sou o Denis Vilante. Como posso lhe ajudar?"
         if state["resumo_enviado"]:
-            if text in ("sim", "quero", "pode", "ok", "claro") or text.startswith("sim"):
-                state["humano"] = True
-                return "Perfeito! Vou te passar para atendimento humano com o Denis, já com o seu resumo. Só um instante."
             if text.startswith(("não", "nao")):
                 state["encerrado"] = True
                 return "Sem problema! Fico por aqui. Se quiser, é só chamar."
             return None
         if not state["intent"]:
-            return ask(state, "intent", "Olá! Sou o Denis. Você quer comprar ou alugar um imóvel?", "Só para eu te ajudar certo: é para comprar ou para alugar?")
+            return ask(state, "intent", "Você quer comprar ou alugar um imóvel?", "Só para eu te ajudar certo: é para comprar ou para alugar?")
         if not state["bairro"]:
             return ask(state, "bairro", f"Perfeito, {state['intent']}! Qual bairro ou região você procura?", "E qual bairro ou região você prefere?")
         if not state["orcamento"]:
@@ -184,8 +186,7 @@ def next_answer(number, text_raw):
         state["resumo_enviado"] = True
         label = "renda/orçamento mensal" if state["intent"] == "alugar" else "orçamento"
         return (f"Perfeito, registrei: você quer {state['intent']}, bairro/região: {state['bairro']}, "
-                f"{label} aproximado: {state['orcamento']}. Vou separar opções nesse perfil. "
-                "Quer que eu te passe agora para atendimento humano com o Denis?")
+                f"{label} aproximado: {state['orcamento']}. Vou fazer as buscas e já retorno com opções para você.")
 
 
 def reply(business_from, to, text):
